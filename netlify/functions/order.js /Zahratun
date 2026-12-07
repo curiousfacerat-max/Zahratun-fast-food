@@ -1,0 +1,99 @@
+const crypto = require("crypto");
+
+const BOT_TOKEN = process.env.BOT_TOKEN;
+const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID;
+
+const json = (code, body) => ({
+  statusCode: code,
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+const esc = (s) =>
+  String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+// Telegram initData imzosini tekshirish
+function verifyInitData(initData) {
+  const params = new URLSearchParams(initData);
+  const hash = params.get("hash");
+  if (!hash) return null;
+  params.delete("hash");
+
+  const dcs = [...params.entries()]
+    .map(([k, v]) => `${k}=${v}`)
+    .sort()
+    .join("\n");
+
+  const secret = crypto.createHmac("sha256", "WebAppData").update(BOT_TOKEN).digest();
+  const calc = crypto.createHmac("sha256", secret).update(dcs).digest("hex");
+  if (calc !== hash) return null;
+
+  const age = Date.now() / 1000 - Number(params.get("auth_date") || 0);
+  if (age > 86400) return null;
+
+  try {
+    return JSON.parse(params.get("user") || "{}");
+  } catch {
+    return {};
+  }
+}
+
+async function tg(method, payload) {
+  const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return r.json();
+}
+
+exports.handler = async (event) => {
+  if (event.httpMethod !== "POST") return json(405, { ok: false, error: "POST kerak" });
+  if (!BOT_TOKEN || !ADMIN_CHAT_ID)
+    return json(500, { ok: false, error: "BOT_TOKEN yoki ADMIN_CHAT_ID sozlanmagan" });
+
+  let data;
+  try {
+    data = JSON.parse(event.body || "{}");
+  } catch {
+    return json(400, { ok: false, error: "Noto'g'ri JSON" });
+  }
+
+  const user = verifyInitData(data.initData || "");
+  if (!user) return json(401, { ok: false, error: "initData noto'g'ri" });
+
+  const o = data.order || {};
+  const items = Array.isArray(o.items) ? o.items.slice(0, 50) : [];
+  if (!items.length) return json(400, { ok: false, error: "Savat bo'sh" });
+
+  const lines = items.map(
+    (x, i) => `${i + 1}. ${esc(x.name)} × ${Number(x.q) || 0} = ${Number(x.sum) || 0} so'm`
+  );
+  const uname = user.username ? `@${user.username}` : esc(user.first_name || "");
+
+  const text =
+    `🛎 <b>Yangi buyurtma</b>\n\n` +
+    `${lines.join("\n")}\n\n` +
+    `💰 <b>Jami:</b> ${Number(o.total) || 0} so'm\n` +
+    `📞 ${esc(o.phone)}\n` +
+    `📍 ${esc(o.address)}\n` +
+    `💳 ${o.payment === "card" ? "Karta" : "Naqd"}\n` +
+    `👤 ${uname} (ID: ${user.id || "-"})`;
+
+  const res = await tg("sendMessage", {
+    chat_id: ADMIN_CHAT_ID,
+    text,
+    parse_mode: "HTML",
+  });
+  if (!res.ok) return json(502, { ok: false, error: res.description });
+
+  // Mijozga tasdiq (bot /start bosilgan bo'lsa ishlaydi)
+  if (user.id) {
+    await tg("sendMessage", {
+      chat_id: user.id,
+      text: "✅ Buyurtmangiz qabul qilindi! Tez orada bog'lanamiz.",
+    }).catch(() => {});
+  }
+
+  return json(200, { ok: true });
+};
